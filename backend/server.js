@@ -10,6 +10,7 @@ const { PDFDocument } = require('@cantoo/pdf-lib');
 const db = require('./db');
 const { applyTfgFallback } = require('./renalFunction');
 const { createLimiter } = require('./limiter');
+const { TOOLS: ASK_TOOLS, runTool: runAskTool, datasetOverview } = require('./askTools');
 
 // Evita que un error no controlado (ej. una promesa rechazada que nadie
 // esperó) tumbe todo el servidor — desde Node 15 el comportamiento por
@@ -70,7 +71,11 @@ app.use(
     },
   })
 );
-app.use(express.json({ limit: '5mb' }));
+// /api/ask recibe los pacientes ya evaluados de toda la base (varios MB con
+// miles de pacientes); el resto de rutas mantiene el límite de 5 MB.
+const askJson = express.json({ limit: '50mb' });
+const defaultJson = express.json({ limit: '5mb' });
+app.use((req, res, next) => (req.path === '/api/ask' ? askJson : defaultJson)(req, res, next));
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -762,16 +767,26 @@ const CACHE_WRITE_MULTIPLIER = 1.25;
 const CACHE_READ_MULTIPLIER = 0.1;
 
 const ASK_SYSTEM_PROMPT = `Eres un asistente que responde preguntas sobre los pacientes y protocolos cargados
-en Aptus, una herramienta de preselección clínica. A continuación recibirás los datos de los pacientes (ya
-evaluados contra cada protocolo, con el resultado Apto/No Apto y los motivos cuando no es Apto) en JSON.
+en Aptus, una herramienta de preselección clínica. No ves los datos de todos los pacientes de una vez: recibes
+un resumen general y consultas el detalle con las herramientas buscar_pacientes (por nombre o identificación)
+y filtrar_pacientes (conteos, listas, rankings y motivos de no aptitud).
 
 Reglas:
-- Respondé ÚNICAMENTE con base en los datos proporcionados. Si la pregunta no se puede responder con esos
-  datos, decilo claramente en vez de inventar.
-- Respondé en español, de forma breve y directa (no repitas la pregunta, no agregues disclaimers largos).
-- Si la respuesta involucra una lista de pacientes, mencioná sus nombres.
-- Los datos ya incluyen el resultado de elegibilidad calculado por la herramienta (campo "protocolos") — usá
-  ese resultado tal cual en vez de volver a evaluar los criterios vos mismo.`;
+- Responde ÚNICAMENTE con base en lo que devuelven las herramientas y el resumen. Si algo no está en los datos,
+  dilo claramente en vez de inventar.
+- Para una lista de nombres, búscalos todos en una sola llamada a buscar_pacientes. Si un nombre no aparece o
+  coincide con varios pacientes, dilo.
+- Responde en español, de forma breve y directa (no repitas la pregunta, no agregues disclaimers largos).
+- La respuesta se muestra como texto plano: no uses Markdown (ni tablas, ni **negritas**, ni encabezados #).
+  Para listas usa una línea por elemento que empiece con "- ".
+- Cada paciente ya trae su resultado de elegibilidad calculado por la herramienta (campo "protocolos"): úsalo tal
+  cual en vez de volver a evaluar los criterios tú mismo.
+- "bloques" son los bloques de carga de historias clínicas (PDF) en los que aparece el paciente; si la lista está
+  vacía, el paciente no viene de ninguna historia cargada en Aptus (por ejemplo, de BD Externa).`;
+
+// Tope de rondas de herramientas por pregunta: evita un ciclo sin fin si el
+// modelo sigue pidiendo consultas.
+const MAX_ASK_TOOL_ROUNDS = 8;
 
 app.post('/api/ask', async (req, res) => {
   try {
@@ -787,62 +802,83 @@ app.post('/api/ask', async (req, res) => {
       throw new Error('Se requieren los datos de pacientes');
     }
 
-    const response = await fetch(`${ANTHROPIC_BASE_URL}/v1/messages`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': ANTHROPIC_API_KEY,
-        'anthropic-version': ANTHROPIC_VERSION,
-      },
-      body: JSON.stringify({
-        model: MODEL,
-        max_tokens: 1024,
-        system: ASK_SYSTEM_PROMPT,
-        messages: [
-          {
-            role: 'user',
-            content: [
-              {
-                type: 'text',
-                text: `Datos de pacientes (JSON):\n${JSON.stringify(patients)}`,
-                cache_control: { type: 'ephemeral' },
-              },
-              {
-                type: 'text',
-                text: `Pregunta: ${question}`,
-              },
-            ],
-          },
+    const messages = [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: `Resumen de los datos (JSON):\n${JSON.stringify(datasetOverview(patients))}` },
+          { type: 'text', text: `Pregunta: ${question}` },
         ],
-      }),
-    });
+      },
+    ];
+    const usageTotal = { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 };
+    let answer = null;
 
-    const data = await response.json();
-    if (!response.ok) {
-      const message = data?.error?.message || `Messages API respondió con estado ${response.status}`;
-      throw new Error(message);
+    for (let round = 0; round <= MAX_ASK_TOOL_ROUNDS && answer === null; round += 1) {
+      const response = await fetch(`${ANTHROPIC_BASE_URL}/v1/messages`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': ANTHROPIC_API_KEY,
+          'anthropic-version': ANTHROPIC_VERSION,
+        },
+        body: JSON.stringify({
+          model: MODEL,
+          max_tokens: 4096,
+          system: [{ type: 'text', text: ASK_SYSTEM_PROMPT, cache_control: { type: 'ephemeral' } }],
+          tools: ASK_TOOLS,
+          // En la última ronda ya no se ofrecen herramientas: el modelo debe responder con lo que tiene.
+          ...(round === MAX_ASK_TOOL_ROUNDS ? { tool_choice: { type: 'none' } } : {}),
+          messages,
+        }),
+      });
+
+      const data = await response.json();
+      if (!response.ok) {
+        const message = data?.error?.message || `Messages API respondió con estado ${response.status}`;
+        throw new Error(message);
+      }
+      const usage = data.usage || {};
+      usageTotal.input += usage.input_tokens || 0;
+      usageTotal.cacheWrite += usage.cache_creation_input_tokens || 0;
+      usageTotal.cacheRead += usage.cache_read_input_tokens || 0;
+      usageTotal.output += usage.output_tokens || 0;
+
+      if (data.stop_reason === 'refusal') {
+        throw new Error('El modelo rechazó responder esta pregunta');
+      }
+      if (data.stop_reason === 'tool_use') {
+        messages.push({ role: 'assistant', content: data.content });
+        const results = data.content
+          .filter((block) => block.type === 'tool_use')
+          .map((block) => ({
+            type: 'tool_result',
+            tool_use_id: block.id,
+            content: JSON.stringify(runAskTool(block.name, block.input, patients)),
+          }));
+        messages.push({ role: 'user', content: results });
+        continue;
+      }
+      answer = (data.content || [])
+        .filter((block) => block.type === 'text')
+        .map((block) => block.text)
+        .join('\n')
+        .trim() || 'No se recibió respuesta del modelo.';
     }
-    if (data.stop_reason === 'refusal') {
-      throw new Error('El modelo rechazó responder esta pregunta');
-    }
 
-    const textBlock = (data.content || []).find((block) => block.type === 'text');
-    const answer = textBlock?.text || 'No se recibió respuesta del modelo.';
-
-    const usage = data.usage || {};
-    const baseInputTokens = usage.input_tokens || 0;
-    const cacheWriteTokens = usage.cache_creation_input_tokens || 0;
-    const cacheReadTokens = usage.cache_read_input_tokens || 0;
-    const outputTokens = usage.output_tokens || 0;
     const costUsd =
-      baseInputTokens * INPUT_PRICE_PER_TOKEN +
-      cacheWriteTokens * INPUT_PRICE_PER_TOKEN * CACHE_WRITE_MULTIPLIER +
-      cacheReadTokens * INPUT_PRICE_PER_TOKEN * CACHE_READ_MULTIPLIER +
-      outputTokens * OUTPUT_PRICE_PER_TOKEN;
+      usageTotal.input * INPUT_PRICE_PER_TOKEN +
+      usageTotal.cacheWrite * INPUT_PRICE_PER_TOKEN * CACHE_WRITE_MULTIPLIER +
+      usageTotal.cacheRead * INPUT_PRICE_PER_TOKEN * CACHE_READ_MULTIPLIER +
+      usageTotal.output * OUTPUT_PRICE_PER_TOKEN;
 
     res.json({ success: true, answer, costUsd });
   } catch (err) {
-    const message = translateAnthropicError(err.message);
+    // translateAnthropicError habla de PDFs cuando el contexto se desborda: aquí
+    // no hay PDF, así que el mensaje se ajusta a una pregunta.
+    const message = isPdfTooBigError(err.message)
+      ? 'La pregunta necesitó más datos de los que el asistente puede leer de una vez. Intenta acotarla (por ejemplo, menos pacientes o un solo protocolo).'
+      : translateAnthropicError(err.message);
     console.error('Error en /api/ask:', err.message);
     res.status(500).json({ success: false, error: message });
   }

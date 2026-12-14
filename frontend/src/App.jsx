@@ -590,6 +590,8 @@ export default function App() {
               <Asistente
                 patients={patients}
                 protocols={protocols}
+                historiaItems={historiaItems}
+                historiaLotes={historiaLotes}
                 history={assistantHistory}
                 onHistoryChange={setAssistantHistory}
               />

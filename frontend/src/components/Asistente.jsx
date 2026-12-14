@@ -3,6 +3,7 @@ import { Sparkles, Send, Loader2, DollarSign, User, X } from 'lucide-react';
 import { evaluatePatientForProtocol } from '../utils/matchEngine';
 import { resolvePatientFlags } from '../utils/nlpEngine';
 import { askAboutData } from '../utils/api';
+import { normalizeIdentification } from '../utils/patientIdentity';
 import ConfirmResetButton from './ConfirmResetButton';
 
 const EXAMPLE_QUESTIONS = [
@@ -12,7 +13,7 @@ const EXAMPLE_QUESTIONS = [
   'Nombra 5 pacientes No Aptos para Maritime 0227 por falta de dato de FEVI',
 ];
 
-export default function Asistente({ patients, protocols, history, onHistoryChange }) {
+export default function Asistente({ patients, protocols, historiaItems = [], historiaLotes = [], history, onHistoryChange }) {
   const [question, setQuestion] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -21,6 +22,21 @@ export default function Asistente({ patients, protocols, history, onHistoryChang
   // el asistente responda con el mismo resultado Apto/No Apto que el resto
   // de la herramienta — en vez de que el modelo vuelva a interpretar los
   // criterios por su cuenta y termine dando una respuesta distinta.
+  // Bloques de carga de historias clínicas en los que aparece cada paciente
+  // (por identificación), para poder responder "¿en qué bloque está X?".
+  const bloquesPorIdentificacion = useMemo(() => {
+    const loteNames = new Map(historiaLotes.map((l) => [l.id, l.fuente || 'Bloque sin nombre']));
+    const map = new Map();
+    for (const it of historiaItems) {
+      const key = normalizeIdentification(it.patient?.identification);
+      if (it.status !== 'done' || !key) continue;
+      const name = loteNames.get(it.loteId) || 'Historias cargadas antes de tener bloques';
+      if (!map.has(key)) map.set(key, new Set());
+      map.get(key).add(name);
+    }
+    return map;
+  }, [historiaItems, historiaLotes]);
+
   const enrichedPatients = useMemo(() => {
     return patients.map((p) => {
       const resolved = resolvePatientFlags(p);
@@ -52,6 +68,7 @@ export default function Asistente({ patients, protocols, history, onHistoryChang
         fa: resolved.fa,
         imc: p.imc,
         fevi: p.fevi,
+        uacr: p.uacr,
         ...Object.fromEntries(
           Object.entries({
             creatinina: p.creatinina,
@@ -69,10 +86,11 @@ export default function Asistente({ patients, protocols, history, onHistoryChang
         eventoCV: resolved.eventoCV,
         demencia: resolved.dementia,
         diagnosticos: p.diagnostics,
+        bloques: [...(bloquesPorIdentificacion.get(normalizeIdentification(p.identification)) || [])],
         protocolos: protocolResults,
       };
     });
-  }, [patients, protocols]);
+  }, [patients, protocols, bloquesPorIdentificacion]);
 
   async function handleAsk(q) {
     const finalQuestion = (q ?? question).trim();
